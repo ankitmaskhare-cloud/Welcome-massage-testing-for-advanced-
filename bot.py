@@ -465,11 +465,13 @@ def send_greeting(chat_id: int, user) -> bool:
     return send_premium(chat_id, GREETING_TEMPLATE.format(name=user_display_name(user)))
 
 
-def send_welcome_contents(chat_id: int, only_index: int | None = None) -> bool:
+def send_welcome_contents(chat_id: int, only_index: int | None = None,
+                          with_buttons: bool = True) -> bool:
     """Send saved welcome content, preserving exact premium-emoji IDs and offsets.
 
     only_index=None  -> saare contents bhejo
     only_index=N     -> sirf contents[N] bhejo (content button ke liye, 0-based)
+    with_buttons     -> False ho to content bina buttons ke jayega
     """
     contents = data.get("welcome_contents", [])
     if only_index is not None:
@@ -492,7 +494,7 @@ def send_welcome_contents(chat_id: int, only_index: int | None = None) -> bool:
             content_type = item.get("type", "text")
             content = item.get("content", "")
             caption = item.get("caption", "") or ""
-            raw_kb = build_raw_keyboard(item.get("buttons", []))
+            raw_kb = build_raw_keyboard(item.get("buttons", [])) if with_buttons else None
 
             if content_type == "text":
                 ok = send_premium(chat_id, content, raw_kb=raw_kb)
@@ -590,7 +592,8 @@ def handle_content_button(c: types.CallbackQuery):
     try: bot.answer_callback_query(c.id)
     except Exception: pass
     add_user(c.from_user.id)
-    send_welcome_contents(c.from_user.id, only_index=idx)
+    # Button dabane par aaya content bina buttons ke jayega.
+    send_welcome_contents(c.from_user.id, only_index=idx, with_buttons=False)
 
 
 @bot.callback_query_handler(func=lambda c: True)
