@@ -162,7 +162,13 @@ def parse_buttons(text: str) -> list:
             break
 
         url = value.strip()
-        if not url.startswith(("http://", "https://", "tg://")):
+        content_no = None
+        if re.fullmatch(r"\d+", url):
+            # URL ki jagah number (jaise 1) = "content #1 bhejo" wala button
+            content_no = int(url)
+            if content_no < 1:
+                continue
+        elif not url.startswith(("http://", "https://", "tg://")):
             continue
 
         # Premium custom emoji can be used as the button icon when placed
@@ -177,7 +183,8 @@ def parse_buttons(text: str) -> list:
 
         btns.append({
             "text": label,
-            "url": url,
+            "url": url if content_no is None else None,
+            "content_no": content_no,
             "color": color,
             "row": row,
             "icon_custom_emoji_id": icon_custom_emoji_id
@@ -202,7 +209,11 @@ def build_raw_keyboard(btns: list) -> dict | None:
     for b in btns:
         r = b.get("row", 0)
         rows.setdefault(r, [])
-        item = {"text": b["text"], "url": b["url"]}
+        if b.get("content_no"):
+            # Content button: dabane par wo content user ko bot me bheja jayega
+            item = {"text": b["text"], "callback_data": f"sendc_{int(b['content_no'])}"}
+        else:
+            item = {"text": b["text"], "url": b["url"]}
         if b.get("color"):
             item["style"] = b["color"]
         if b.get("icon_custom_emoji_id"):
@@ -454,9 +465,15 @@ def send_greeting(chat_id: int, user) -> bool:
     return send_premium(chat_id, GREETING_TEMPLATE.format(name=user_display_name(user)))
 
 
-def send_welcome_contents(chat_id: int) -> bool:
-    """Send saved welcome content, preserving exact premium-emoji IDs and offsets."""
+def send_welcome_contents(chat_id: int, only_index: int | None = None) -> bool:
+    """Send saved welcome content, preserving exact premium-emoji IDs and offsets.
+
+    only_index=None  -> saare contents bhejo
+    only_index=N     -> sirf contents[N] bhejo (content button ke liye, 0-based)
+    """
     contents = data.get("welcome_contents", [])
+    if only_index is not None:
+        contents = [contents[only_index]] if 0 <= only_index < len(contents) else []
     if not contents:
         return False
 
@@ -555,11 +572,34 @@ def cmd_start(m: types.Message):
         # Sabse pehle auto greeting (user ke naam ke saath) jayegi.
         send_greeting(m.chat.id, m.from_user)
         if not send_welcome_contents(m.chat.id):
-            send_premium(m.chat.id, "")
+            send_premium(m.chat.id, "hello! aap yahan message kar sakte ho, admin tak pahunchega. 🙂")
+
+def handle_content_button(c: types.CallbackQuery):
+    """Kisi bhi user ke liye: button dabane par Join Content #N usko bot me bhejo."""
+    try:
+        idx = int(c.data.split("_", 1)[1]) - 1
+    except (ValueError, IndexError):
+        idx = -1
+
+    contents = data.get("welcome_contents", [])
+    if not (0 <= idx < len(contents)):
+        try: bot.answer_callback_query(c.id, "❌ ye content ab available nahi hai", show_alert=True)
+        except Exception: pass
+        return
+
+    try: bot.answer_callback_query(c.id)
+    except Exception: pass
+    add_user(c.from_user.id)
+    send_welcome_contents(c.from_user.id, only_index=idx)
+
 
 @bot.callback_query_handler(func=lambda c: True)
 def on_callback(c: types.CallbackQuery):
     uid = c.from_user.id
+    # Content button (sendc_N) sabke liye chalega, admin panel buttons sirf admin ke liye.
+    if c.data and c.data.startswith("sendc_"):
+        handle_content_button(c)
+        return
     if not is_admin(uid):
         bot.answer_callback_query(c.id, "❌ sirf admin", show_alert=True)
         return
@@ -655,7 +695,11 @@ def on_callback(c: types.CallbackQuery):
             "• har button ka alag <b>row</b> number do to sab alag line me aayenge\n"
             "• same row number do to side-by-side aayenge\n"
             "• row na likho to bhi har button alag line me aayega\n"
-            "• color optional hai: blue / green / red"
+            "• color optional hai: blue / green / red\n\n"
+            "📩 <b>Content button:</b> URL ki jagah content number likho (jaise <code>1</code>), "
+            "to button dabane par wo content user ko bot me aa jayega.\n"
+            "<code>Check now 🚀 | 1 /green/row:1</code>\n"
+            "(number wahi hai jo Join Content list me 1., 2. likha hota hai)"
         )
         try: bot.edit_message_text(txt, chat_id, msg_id, parse_mode="HTML", reply_markup=cancel_kb())
         except: bot.send_message(chat_id, txt, parse_mode="HTML", reply_markup=cancel_kb())
@@ -677,7 +721,7 @@ def on_callback(c: types.CallbackQuery):
         if st.get("mode") == "broadcast_buttons_wait":
             st["mode"] = "broadcast_buttons_input"
             states[uid] = st
-            try: bot.edit_message_text("🔘 Buttons bhejein (format: Text | url/color/row:X)", chat_id, msg_id, reply_markup=cancel_kb())
+            try: bot.edit_message_text("🔘 Buttons bhejein (format: Text | url ya content number /color/row:X)", chat_id, msg_id, reply_markup=cancel_kb())
             except: bot.send_message(chat_id, "🔘 Buttons bhejein", reply_markup=cancel_kb())
         return
 
