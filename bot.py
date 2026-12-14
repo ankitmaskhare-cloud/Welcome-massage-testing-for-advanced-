@@ -555,7 +555,7 @@ def cmd_start(m: types.Message):
         # Sabse pehle auto greeting (user ke naam ke saath) jayegi.
         send_greeting(m.chat.id, m.from_user)
         if not send_welcome_contents(m.chat.id):
-            send_premium(m.chat.id, "hello! aap yahan message kar sakte ho, admin tak pahunchega. 🙂")
+            send_premium(m.chat.id, "")
 
 @bot.callback_query_handler(func=lambda c: True)
 def on_callback(c: types.CallbackQuery):
