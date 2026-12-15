@@ -4,11 +4,14 @@ import logging
 import threading
 import random
 import re
+import time
+import html
 import requests
 from flask import Flask
 import telebot
 from telebot import types
 from telebot.types import MessageEntity
+from telebot.apihelper import ApiTelegramException
 
 # ═════════════════════════════════════════════
 # CONFIG
@@ -32,6 +35,11 @@ DEFAULT_DATA = {
     "req_users": [],
     "welcome_contents": [], # List of dicts: {"type": "text/photo/video/doc", "content": "...", "caption": "...", "buttons": []}
     "premium_emoji_map": {},
+    "auto_accept": False,          # join request auto-accept ON/OFF
+    "pending_requests": [],        # [{"user_id", "chat_id", "name", "welcomed"}] jo accept nahi hui
+    "req_chats": {},               # {chat_id(str): title} jin channels se request aayi
+    "bottom_buttons": [],          # users ki chat me neeche wali keyboard
+    "bottom_labels_seen": [],      # purane labels (stale keyboard handle karne ke liye)
 }
 
 def load_data() -> dict:
@@ -49,7 +57,7 @@ def load_data() -> dict:
                 
                 for k, v in DEFAULT_DATA.items():
                     if k not in d:
-                        d[k] = v
+                        d[k] = v.copy() if isinstance(v, (dict, list)) else v
                 return d
         except Exception as e:
             logger.error(f"load_data: {e}")
@@ -113,8 +121,43 @@ def convert_premium_emojis(text: str):
 # ═════════════════════════════════════════════
 # BUTTONS PARSER
 # ═════════════════════════════════════════════
+def parse_content_ids(value: str) -> list | None:
+    """Content numbers parse karo: '1' -> [1], '1-3' -> [1,2,3], '1,4' -> [1,4], '1-2,5' -> [1,2,5].
+    Valid na ho to None."""
+    value = (value or "").strip().replace(" ", "")
+    if not re.fullmatch(r"\d+(?:-\d+)?(?:,\d+(?:-\d+)?)*", value):
+        return None
+    ids: list = []
+    for part in value.split(","):
+        if "-" in part:
+            a, b = (int(x) for x in part.split("-"))
+            if a > b:
+                a, b = b, a
+            if b - a > 49:
+                return None
+            nums = range(a, b + 1)
+        else:
+            nums = [int(part)]
+        for n in nums:
+            if n < 1:
+                return None
+            if n not in ids:
+                ids.append(n)
+    return ids or None
+
+
+def button_content_ids(b: dict) -> list | None:
+    """Button content-button hai to uske content numbers (purane 'content_no' format ke saath compatible)."""
+    ids = b.get("content_ids")
+    if ids:
+        return ids
+    if b.get("content_no"):
+        return [int(b["content_no"])]
+    return None
+
+
 def parse_buttons(text: str) -> list:
-    """Parse button lines: Text | URL/color/row:N (or URL/row:N/color)."""
+    """Parse button lines: Text | URL ya content number(s) /color/row:N (order kuch bhi)."""
     btns = []
     if not text:
         return btns
@@ -162,12 +205,11 @@ def parse_buttons(text: str) -> list:
             break
 
         url = value.strip()
-        content_no = None
-        if re.fullmatch(r"\d+", url):
-            # URL ki jagah number (jaise 1) = "content #1 bhejo" wala button
-            content_no = int(url)
-            if content_no < 1:
-                continue
+        content_ids = parse_content_ids(url)
+        if content_ids:
+            # URL ki jagah number(s) (jaise 1 ya 1-2) = "ye content(s) bhejo" wala button
+            if len("sendc_" + ",".join(str(i) for i in content_ids)) > 64:
+                continue  # Telegram callback_data limit (64 bytes)
         elif not url.startswith(("http://", "https://", "tg://")):
             continue
 
@@ -183,8 +225,8 @@ def parse_buttons(text: str) -> list:
 
         btns.append({
             "text": label,
-            "url": url if content_no is None else None,
-            "content_no": content_no,
+            "url": None if content_ids else url,
+            "content_ids": content_ids,
             "color": color,
             "row": row,
             "icon_custom_emoji_id": icon_custom_emoji_id
@@ -209,9 +251,10 @@ def build_raw_keyboard(btns: list) -> dict | None:
     for b in btns:
         r = b.get("row", 0)
         rows.setdefault(r, [])
-        if b.get("content_no"):
-            # Content button: dabane par wo content user ko bot me bheja jayega
-            item = {"text": b["text"], "callback_data": f"sendc_{int(b['content_no'])}"}
+        ids = button_content_ids(b)
+        if ids:
+            # Content button: dabane par wo content(s) user ko bot me bheje jayenge
+            item = {"text": b["text"], "callback_data": "sendc_" + ",".join(str(i) for i in ids)}
         else:
             item = {"text": b["text"], "url": b["url"]}
         if b.get("color"):
@@ -221,6 +264,23 @@ def build_raw_keyboard(btns: list) -> dict | None:
         rows[r].append(item)
     keyboard = [rows[k] for k in sorted(rows.keys())]
     return {"inline_keyboard": keyboard}
+
+
+def build_reply_keyboard(btns: list, styled: bool = True) -> dict | None:
+    """Users ki chat me NEECHE wali keyboard (4-square icon wali). Sirf text jaata hai,
+    dabane par bot ko wahi text message aata hai (on_bottom_button usse handle karta hai)."""
+    if not btns:
+        return None
+    rows = {}
+    for b in btns:
+        item = {"text": b["text"]}
+        if styled:
+            if b.get("color"):
+                item["style"] = b["color"]
+            if b.get("icon_custom_emoji_id"):
+                item["icon_custom_emoji_id"] = str(b["icon_custom_emoji_id"])
+        rows.setdefault(b.get("row", 0), []).append(item)
+    return {"keyboard": [rows[k] for k in sorted(rows.keys())], "resize_keyboard": True}
 
 # ═════════════════════════════════════════════
 # TELEGRAM INLINE KEYBOARD HELPER
@@ -377,6 +437,15 @@ def main_panel_kb() -> types.InlineKeyboardMarkup:
         types.InlineKeyboardButton("🧠 Learn Emoji", callback_data="menu_learn"),
         types.InlineKeyboardButton("🧹 Clear Emojis", callback_data="menu_clear_emoji"),
     )
+    kb.add(
+        types.InlineKeyboardButton("⌨️ Bottom Buttons", callback_data="menu_bottom"),
+        types.InlineKeyboardButton(f"📥 Pending ({len(data.get('pending_requests', []))})", callback_data="menu_pending"),
+    )
+    on = bool(data.get("auto_accept"))
+    kb.add(
+        types.InlineKeyboardButton(("🟢" if on else "⚪") + " Accept ON", callback_data="acc_on"),
+        types.InlineKeyboardButton(("⚪" if on else "🔴") + " Accept OFF", callback_data="acc_off"),
+    )
     return kb
 
 def back_kb() -> types.InlineKeyboardMarkup:
@@ -402,7 +471,9 @@ def show_main_panel(chat_id: int, edit_msg_id: int | None = None, name: str = "A
         f"👑 Admin: <b>{name}</b>\n"
         f"👥 Users: <b>{len(data['users'])}</b>\n"
         f"📥 Requests: <b>{len(data['req_users'])}</b>\n"
-        f"🧠 Emojis: <b>{len(data.get('premium_emoji_map', {}))}</b>\n\n"
+        f"🧠 Emojis: <b>{len(data.get('premium_emoji_map', {}))}</b>\n"
+        f"✅ Join Accept: <b>{'ON 🟢' if data.get('auto_accept') else 'OFF 🔴'}</b>\n"
+        f"⏳ Pending: <b>{len(data.get('pending_requests', []))}</b>\n\n"
         f"<i>Button dabao, section khul jaayega</i>"
     )
     kb = main_panel_kb()
@@ -410,7 +481,9 @@ def show_main_panel(chat_id: int, edit_msg_id: int | None = None, name: str = "A
         try:
             bot.edit_message_text(txt, chat_id, edit_msg_id, parse_mode="HTML", reply_markup=kb)
             return
-        except Exception: pass
+        except Exception as e:
+            if "not modified" in str(e).lower():
+                return
     bot.send_message(chat_id, txt, parse_mode="HTML", reply_markup=kb)
 
 def show_join_manager(chat_id: int, msg_id: int = None):
@@ -460,22 +533,46 @@ def user_display_name(user) -> str:
     return f"@{username}" if username else "Friend"
 
 
-def send_greeting(chat_id: int, user) -> bool:
-    """Welcome content se pehle auto greeting bhejo, user ke naam ke saath."""
-    return send_premium(chat_id, GREETING_TEMPLATE.format(name=user_display_name(user)))
+def current_labels() -> list:
+    return [b.get("text") for b in data.get("bottom_buttons", []) if b.get("text")]
 
 
-def send_welcome_contents(chat_id: int, only_index: int | None = None,
+def has_style_extras(btns: list) -> bool:
+    return any(b.get("color") or b.get("icon_custom_emoji_id") for b in btns)
+
+
+def send_text_with_bottom_kb(chat_id: int, text: str, remove_if_empty: bool = False) -> bool:
+    """Text bhejo aur usi message ke saath neeche wali keyboard attach karo.
+    Color/icon reject hon to bina color/icon ke, wo bhi fail ho to sirf text."""
+    btns = data.get("bottom_buttons") or []
+    if btns:
+        for styled in ([True, False] if has_style_extras(btns) else [False]):
+            if send_premium(chat_id, text, raw_kb=build_reply_keyboard(btns, styled=styled)):
+                return True
+    elif remove_if_empty:
+        # Admin ne buttons hata diye hon to user ki purani keyboard bhi hat jaye
+        if send_premium(chat_id, text, raw_kb={"remove_keyboard": True}):
+            return True
+    return send_premium(chat_id, text)
+
+
+def send_greeting(chat_id: int, name: str, remove_if_empty: bool = False) -> bool:
+    """Welcome content se pehle auto greeting bhejo, user ke naam ke saath.
+    Neeche wali keyboard isi greeting ke saath jaati hai."""
+    return send_text_with_bottom_kb(chat_id, GREETING_TEMPLATE.format(name=name), remove_if_empty)
+
+
+def send_welcome_contents(chat_id: int, only_indexes: list | None = None,
                           with_buttons: bool = True) -> bool:
     """Send saved welcome content, preserving exact premium-emoji IDs and offsets.
 
-    only_index=None  -> saare contents bhejo
-    only_index=N     -> sirf contents[N] bhejo (content button ke liye, 0-based)
-    with_buttons     -> False ho to content bina buttons ke jayega
+    only_indexes=None   -> saare contents bhejo
+    only_indexes=[0,2]  -> sirf contents[0] aur contents[2] bhejo (0-based, is order me)
+    with_buttons        -> False ho to content bina buttons ke jayega
     """
     contents = data.get("welcome_contents", [])
-    if only_index is not None:
-        contents = [contents[only_index]] if 0 <= only_index < len(contents) else []
+    if only_indexes is not None:
+        contents = [contents[i] for i in only_indexes if 0 <= i < len(contents)]
     if not contents:
         return False
 
@@ -562,6 +659,335 @@ def send_welcome_contents(chat_id: int, only_index: int | None = None,
     return sent_any
 
 
+# ═════════════════════════════════════════════
+# JOIN REQUEST ACCEPT (ON/OFF) + PENDING
+# ═════════════════════════════════════════════
+esc = html.escape
+pending_lock = threading.RLock()
+bulk_lock = threading.Lock()
+warned_keys: set = set()
+GONE_ERRORS = ("USER_ALREADY_PARTICIPANT", "HIDE_REQUESTER_MISSING")
+
+
+def notify(chat_id, text: str):
+    try:
+        bot.send_message(chat_id, text, parse_mode="HTML")
+    except Exception as e:
+        logger.warning("notify %s: %s", chat_id, e)
+
+
+def start_background(fn, *args):
+    threading.Thread(target=fn, args=args, daemon=True).start()
+
+
+def warn_admins_once(key: str, text: str):
+    if key in warned_keys:
+        return
+    warned_keys.add(key)
+    for aid in ADMIN_IDS:
+        notify(aid, text)
+
+
+def remember_chat(chat):
+    cid = str(chat.id)
+    title = getattr(chat, "title", None) or getattr(chat, "username", None) or cid
+    if data["req_chats"].get(cid) != title:
+        data["req_chats"][cid] = title
+        save_data()
+
+
+def add_pending(chat_id, user_id: int, name: str, welcomed: bool = False):
+    with pending_lock:
+        for p in data["pending_requests"]:
+            if p.get("user_id") == user_id and p.get("chat_id") == chat_id:
+                if welcomed and not p.get("welcomed"):
+                    p["welcomed"] = True
+                    save_data()
+                return
+        data["pending_requests"].append(
+            {"user_id": user_id, "chat_id": chat_id, "name": name, "welcomed": welcomed}
+        )
+        save_data()
+
+
+def remove_pending(chat_id, user_id: int, save: bool = True):
+    with pending_lock:
+        before = len(data["pending_requests"])
+        data["pending_requests"] = [
+            p for p in data["pending_requests"]
+            if not (p.get("user_id") == user_id and p.get("chat_id") == chat_id)
+        ]
+        if save and len(data["pending_requests"]) != before:
+            save_data()
+
+
+def approve_request(chat_id, user_id: int):
+    """Join request approve karo. Returns (status, error):
+    'ok'    -> approve ho gayi
+    'gone'  -> request ab exist nahi karti (user pehle hi member hai / request wapas le li)
+    'error' -> kuch aur galat (rights, network...)"""
+    for attempt in range(3):
+        try:
+            bot.approve_chat_join_request(chat_id, user_id)
+            return "ok", ""
+        except ApiTelegramException as e:
+            desc = str(getattr(e, "description", "") or e)
+            if getattr(e, "error_code", None) == 429 and attempt < 2:
+                wait = 5
+                try:
+                    wait = int(e.result_json.get("parameters", {}).get("retry_after", 5))
+                except Exception:
+                    pass
+                time.sleep(min(wait, 60) + 1)
+                continue
+            if any(g in desc for g in GONE_ERRORS):
+                return "gone", desc
+            return "error", desc
+        except Exception as e:
+            return "error", str(e)
+    return "error", "rate limited"
+
+
+def accept_user(chat_id, user_id: int, name: str, user_chat_id=None) -> str:
+    """Pehle greeting + content bhejo, phir request approve karo.
+    (Telegram: user ko message bhejne ki permission join request ke 5 minute tak ya
+    request process hone tak hi rehti hai, isliye approve SE PEHLE bhejte hain.)"""
+    target = user_chat_id or user_id
+    greeted = send_greeting(target, name)
+    content_ok = send_welcome_contents(target)
+    status, err = approve_request(chat_id, user_id)
+    if status == "error":
+        add_pending(chat_id, user_id, name, welcomed=bool(greeted or content_ok))
+        warn_admins_once(
+            "approve_fail",
+            "⚠️ <b>Join request accept nahi ho payi.</b>\n"
+            f"Error: <code>{esc(err)}</code>\n\n"
+            "Bot ko channel me admin banao aur <b>Invite Users</b> (Add Members) permission do. "
+            "Request pending list me save hai.",
+        )
+    else:
+        remove_pending(chat_id, user_id)
+    return status
+
+
+def process_pending(notify_chat: int | None = None):
+    """Pending list ke sabhi users ko content bhejo + accept karo."""
+    if not bulk_lock.acquire(blocking=False):
+        if notify_chat:
+            notify(notify_chat, "⏳ Ek bulk process pehle se chal raha hai, thoda ruko.")
+        return
+    try:
+        with pending_lock:
+            items = list(data["pending_requests"])
+        if not items:
+            if notify_chat:
+                notify(notify_chat, "ℹ️ Abhi koi pending request nahi hai.")
+            return
+
+        approved = delivered = gone = failed = 0
+        last_err = ""
+        for n, it in enumerate(items, 1):
+            cid, uid = it.get("chat_id"), it.get("user_id")
+            name = it.get("name") or "Friend"
+            welcomed = False
+            if not it.get("welcomed"):
+                greeted = send_greeting(uid, name)
+                content_ok = send_welcome_contents(uid)
+                welcomed = bool(greeted or content_ok)
+                if welcomed:
+                    delivered += 1
+            status, err = approve_request(cid, uid)
+            if status == "ok":
+                approved += 1
+                remove_pending(cid, uid, save=False)
+            elif status == "gone":
+                gone += 1
+                remove_pending(cid, uid, save=False)
+            else:
+                failed += 1
+                last_err = err
+                if welcomed:
+                    it["welcomed"] = True
+            if n % 25 == 0:
+                save_data()
+            time.sleep(0.05)
+        save_data()
+
+        if notify_chat:
+            txt = (
+                "✅ <b>Pending requests process ho gayi</b>\n\n"
+                f"✔️ Accepted: <b>{approved}</b>\n"
+                f"📩 Content gaya: <b>{delivered}</b>\n"
+                f"ℹ️ Pehle se resolved: <b>{gone}</b>\n"
+                f"❌ Failed: <b>{failed}</b>"
+            )
+            if failed and last_err:
+                txt += f"\n<code>{esc(last_err)}</code>"
+            if delivered < approved:
+                txt += "\n\n<i>Kuch users ko content nahi ja paya: unhone bot start nahi kiya tha "
+                txt += "(Telegram bina /start ke sirf 5 minute tak message bhejne deta hai).</i>"
+            notify(notify_chat, txt)
+    finally:
+        bulk_lock.release()
+
+
+def lookup_name(uid: int) -> str:
+    try:
+        ch = bot.get_chat(uid)
+        name = " ".join(p for p in (getattr(ch, "first_name", None), getattr(ch, "last_name", None)) if p).strip()
+        if name:
+            return name
+        if getattr(ch, "username", None):
+            return "@" + ch.username
+    except Exception:
+        pass
+    return "Friend"
+
+
+def sweep_old_requests(notify_chat: int, channel):
+    """Purani requests: bot ne jin users ko pehle dekha (req_users) unki pending request
+    us channel me accept karo. Bot API pending list nahi deta, isliye har user try hota hai."""
+    if not bulk_lock.acquire(blocking=False):
+        notify(notify_chat, "⏳ Ek bulk process pehle se chal raha hai, thoda ruko.")
+        return
+    try:
+        users = list(data.get("req_users", []))
+        approved = delivered = skipped = failed = bad_streak = 0
+        last_err = ""
+        aborted = False
+        for uid in users:
+            status, err = approve_request(channel, uid)
+            if status == "ok":
+                bad_streak = 0
+                approved += 1
+                name = lookup_name(uid)
+                greeted = send_greeting(uid, name)
+                content_ok = send_welcome_contents(uid)
+                if greeted or content_ok:
+                    delivered += 1
+                if isinstance(channel, int):
+                    remove_pending(channel, uid, save=False)
+            elif status == "gone":
+                bad_streak = 0
+                skipped += 1
+            else:
+                failed += 1
+                last_err = err
+                bad_streak += 1
+                if approved == 0 and bad_streak >= 3:
+                    aborted = True   # channel ID galat ya bot ke paas rights nahi
+                    break
+            time.sleep(0.05)
+        save_data()
+
+        if aborted:
+            notify(
+                notify_chat,
+                "❌ <b>Rok diya</b>: pehle 3 try fail hue.\n"
+                f"<code>{esc(last_err)}</code>\n\n"
+                "Channel ID sahi hai? Bot us channel me admin hai aur <b>Invite Users</b> permission hai?",
+            )
+            return
+        txt = (
+            "✅ <b>Purani requests check ho gayi</b>\n\n"
+            f"👥 Check kiye: <b>{len(users)}</b>\n"
+            f"✔️ Accepted: <b>{approved}</b>\n"
+            f"📩 Content gaya: <b>{delivered}</b>\n"
+            f"➖ Koi pending request nahi mili: <b>{skipped}</b>\n"
+            f"❌ Failed: <b>{failed}</b>"
+        )
+        if delivered < approved:
+            txt += "\n\n<i>Jinhone bot start nahi kiya unhe content nahi ja sakta (Telegram ka 5 minute rule).</i>"
+        notify(notify_chat, txt)
+    finally:
+        bulk_lock.release()
+
+
+def handle_accept_toggle(c: types.CallbackQuery, want: bool):
+    chat_id = c.message.chat.id
+    msg_id = c.message.message_id
+    name = c.from_user.first_name or "Admin"
+    if bool(data.get("auto_accept")) == want:
+        bot.answer_callback_query(c.id, "ℹ️ Pehle se " + ("ON" if want else "OFF") + " hai")
+        return
+    data["auto_accept"] = want
+    save_data()
+    bot.answer_callback_query(c.id, "✅ Accept ON ho gaya" if want else "⏸ Accept OFF ho gaya")
+    show_main_panel(chat_id, edit_msg_id=msg_id, name=name)
+    n = len(data.get("pending_requests", []))
+    if want and n:
+        notify(chat_id, f"⏳ {n} pending requests accept karke content bhej raha hu...")
+        start_background(process_pending, chat_id)
+
+
+# ═════════════════════════════════════════════
+# PENDING / BOTTOM BUTTONS PANELS
+# ═════════════════════════════════════════════
+def edit_or_send(chat_id: int, msg_id: int | None, txt: str, kb=None):
+    if msg_id:
+        try:
+            bot.edit_message_text(txt, chat_id, msg_id, parse_mode="HTML", reply_markup=kb)
+            return
+        except Exception as e:
+            if "not modified" in str(e).lower():
+                return
+    bot.send_message(chat_id, txt, parse_mode="HTML", reply_markup=kb)
+
+
+def known_channels_text() -> str:
+    chats = data.get("req_chats", {})
+    if not chats:
+        return ""
+    return "\n\n📣 <b>Known channels:</b>\n" + "\n".join(
+        f"• {esc(str(t))} — <code>{cid}</code>" for cid, t in chats.items()
+    )
+
+
+def show_pending_manager(chat_id: int, msg_id: int | None = None):
+    n = len(data.get("pending_requests", []))
+    on = bool(data.get("auto_accept"))
+    txt = (
+        "📥 <b>PENDING REQUESTS</b>\n\n"
+        f"✅ Auto Accept: <b>{'ON 🟢' if on else 'OFF 🔴'}</b>\n"
+        f"⏳ Pending (jo bot ne dekhi): <b>{n}</b>\n\n"
+        "• Accept OFF me aayi requests yahan jama hoti hain.\n"
+        "• <b>Approve All Now</b>: sabko content bhejkar accept karta hai.\n"
+        "• <b>Purani Requests</b>: jo requests bot ke paas save nahi thi unhe bhi accept karta hai "
+        "(channel ID deni padti hai)."
+    ) + known_channels_text()
+    kb = types.InlineKeyboardMarkup(row_width=1)
+    kb.add(types.InlineKeyboardButton(f"✅ Approve All Now ({n})", callback_data="pend_approve"))
+    kb.add(types.InlineKeyboardButton("🕘 Purani Requests Approve", callback_data="pend_old"))
+    kb.add(types.InlineKeyboardButton("⬅️ Back", callback_data="menu_main"))
+    edit_or_send(chat_id, msg_id, txt, kb)
+
+
+def describe_button_target(b: dict) -> str:
+    ids = button_content_ids(b)
+    if ids:
+        return "content " + ",".join(str(i) for i in ids)
+    return b.get("url") or "-"
+
+
+def show_bottom_manager(chat_id: int, msg_id: int | None = None):
+    btns = data.get("bottom_buttons", [])
+    txt = "⌨️ <b>BOTTOM BUTTONS</b>\n<i>(users ki chat me neeche wali keyboard)</i>\n\n"
+    if not btns:
+        txt += "<i>abhi koi button set nahi hai.</i>"
+    else:
+        for b in btns:
+            txt += f"• <b>{esc(b['text'])}</b> → {esc(describe_button_target(b))} <i>(row {b.get('row', 0)})</i>\n"
+    txt += (
+        "\n\nℹ️ Naya keyboard users ko tab milta hai jab wo /start karein ya naya join request bhejein."
+    )
+    kb = types.InlineKeyboardMarkup(row_width=1)
+    kb.add(types.InlineKeyboardButton("🔘 Set Buttons", callback_data="bb_set"))
+    if btns:
+        kb.add(types.InlineKeyboardButton("🗑 Clear All", callback_data="bb_clear"))
+    kb.add(types.InlineKeyboardButton("⬅️ Back", callback_data="menu_main"))
+    edit_or_send(chat_id, msg_id, txt, kb)
+
+
 @bot.message_handler(commands=["start"])
 def cmd_start(m: types.Message):
     add_user(m.from_user.id)
@@ -572,19 +998,17 @@ def cmd_start(m: types.Message):
         # Manual /start par bhi wahi configured welcome contents bhejo
         # jo channel join request par bheje jaate hain.
         # Sabse pehle auto greeting (user ke naam ke saath) jayegi.
-        send_greeting(m.chat.id, m.from_user)
+        send_greeting(m.chat.id, user_display_name(m.from_user), remove_if_empty=True)
         if not send_welcome_contents(m.chat.id):
             send_premium(m.chat.id, "hello! aap yahan message kar sakte ho, admin tak pahunchega. 🙂")
 
 def handle_content_button(c: types.CallbackQuery):
     """Kisi bhi user ke liye: button dabane par Join Content #N usko bot me bhejo."""
-    try:
-        idx = int(c.data.split("_", 1)[1]) - 1
-    except (ValueError, IndexError):
-        idx = -1
-
+    raw = c.data.split("_", 1)[1] if c.data and "_" in c.data else ""
+    ids = parse_content_ids(raw) or []          # "1" ya "1-2" ya "1,3"
     contents = data.get("welcome_contents", [])
-    if not (0 <= idx < len(contents)):
+    idxs = [i - 1 for i in ids if 1 <= i <= len(contents)]
+    if not idxs:
         try: bot.answer_callback_query(c.id, "❌ ye content ab available nahi hai", show_alert=True)
         except Exception: pass
         return
@@ -593,7 +1017,7 @@ def handle_content_button(c: types.CallbackQuery):
     except Exception: pass
     add_user(c.from_user.id)
     # Button dabane par aaya content bina buttons ke jayega.
-    send_welcome_contents(c.from_user.id, only_index=idx, with_buttons=False)
+    send_welcome_contents(c.from_user.id, only_indexes=idxs, with_buttons=False)
 
 
 @bot.callback_query_handler(func=lambda c: True)
@@ -609,6 +1033,12 @@ def on_callback(c: types.CallbackQuery):
     cb = c.data
     chat_id = c.message.chat.id
     msg_id = c.message.message_id
+
+    # Accept ON/OFF apna toast khud dikhata hai
+    if cb in ("acc_on", "acc_off"):
+        handle_accept_toggle(c, cb == "acc_on")
+        return
+
     bot.answer_callback_query(c.id)
 
     if cb == "cancel_chat":
@@ -708,6 +1138,60 @@ def on_callback(c: types.CallbackQuery):
         except: bot.send_message(chat_id, txt, parse_mode="HTML", reply_markup=cancel_kb())
         return
 
+    # ── PENDING REQUESTS ──
+    if cb == "menu_pending":
+        show_pending_manager(chat_id, msg_id)
+        return
+
+    if cb == "pend_approve":
+        n = len(data.get("pending_requests", []))
+        if not n:
+            notify(chat_id, "ℹ️ Abhi koi pending request nahi hai.")
+            return
+        notify(chat_id, f"⏳ {n} requests accept karke content bhej raha hu...")
+        start_background(process_pending, chat_id)
+        return
+
+    if cb == "pend_old":
+        states[uid] = {"mode": "sweep_wait_chat"}
+        txt = (
+            "🕘 <b>PURANI REQUESTS</b>\n\n"
+            "Channel ka ID (jaise <code>-1001234567890</code>) ya @username bhejo.\n"
+            f"Bot jin <b>{len(data.get('req_users', []))}</b> users ko pehle dekh chuka hai, "
+            "unki pending request us channel me accept karega aur content bhejega."
+        ) + known_channels_text()
+        edit_or_send(chat_id, msg_id, txt, cancel_kb())
+        return
+
+    # ── BOTTOM BUTTONS ──
+    if cb == "menu_bottom":
+        show_bottom_manager(chat_id, msg_id)
+        return
+
+    if cb == "bb_set":
+        states[uid] = {"mode": "bb_input"}
+        txt = (
+            "⌨️ <b>Bottom Buttons set karo</b>\n\n"
+            "Har line ek button:\n"
+            "<code>24/7 SUPPORT | https://t.me/+AbCdEfGh /green/row:1\n"
+            "Offer 🎁 | 1 /blue/row:2\n"
+            "More | 1-2 /red/row:2</code>\n\n"
+            "• URL likha to user ko link wala button milega (Telegram neeche wale button se seedha "
+            "link nahi khol sakta, isliye bot ek button bhejta hai)\n"
+            "• URL ki jagah content number (<code>1</code>, <code>1-2</code>, <code>1,3</code>) "
+            "likha to wo content chat me aa jayega\n"
+            "• row aur color optional hain (pehle jaise)\n"
+            "• max 10 buttons. Purane buttons replace ho jayenge."
+        )
+        edit_or_send(chat_id, msg_id, txt, cancel_kb())
+        return
+
+    if cb == "bb_clear":
+        data["bottom_buttons"] = []
+        save_data()
+        show_bottom_manager(chat_id, msg_id)
+        return
+
     # (BROADCAST & OTHER PANELS remain same)
     if cb == "menu_broadcast":
         states[uid] = {"mode": "broadcast_wait_msg"}
@@ -750,7 +1234,13 @@ def on_callback(c: types.CallbackQuery):
         return
 
     if cb == "menu_stats":
-        txt = f"📊 users: {len(data['users'])}\n📥 requests: {len(data['req_users'])}\n🧠 emojis: {len(data.get('premium_emoji_map', {}))}"
+        txt = (
+            f"📊 users: {len(data['users'])}\n📥 requests: {len(data['req_users'])}\n"
+            f"🧠 emojis: {len(data.get('premium_emoji_map', {}))}\n"
+            f"✅ join accept: {'ON' if data.get('auto_accept') else 'OFF'}\n"
+            f"⏳ pending: {len(data.get('pending_requests', []))}\n"
+            f"⌨️ bottom buttons: {len(data.get('bottom_buttons', []))}"
+        )
         try: bot.edit_message_text(txt, chat_id, msg_id, reply_markup=back_kb())
         except: bot.send_message(chat_id, txt, reply_markup=back_kb())
         return
@@ -843,6 +1333,36 @@ def admin_state_handler(m: types.Message):
         show_join_manager(m.chat.id)
         return
 
+    if mode == "bb_input":
+        btns = parse_buttons(m.text or "")
+        if not btns:
+            send_premium(m.chat.id, "❌ koi valid button nahi mila. Format: Text | url ya content number /color/row:X")
+            return
+        data["bottom_buttons"] = btns
+        seen = data.setdefault("bottom_labels_seen", [])
+        for b in btns:
+            if b["text"] not in seen:
+                seen.append(b["text"])
+        del seen[:-200]
+        save_data()
+        states.pop(uid, None)
+        show_bottom_manager(m.chat.id)
+        return
+
+    if mode == "sweep_wait_chat":
+        raw = (m.text or "").strip()
+        if re.fullmatch(r"-?\d{5,}", raw):
+            target = int(raw)
+        elif re.fullmatch(r"@\w{4,}", raw):
+            target = raw
+        else:
+            send_premium(m.chat.id, "❌ channel ID (jaise -1001234567890) ya @username bhejo.")
+            return
+        states.pop(uid, None)
+        notify(m.chat.id, f"⏳ {len(data.get('req_users', []))} purane users check kar raha hu...")
+        start_background(sweep_old_requests, m.chat.id, target)
+        return
+
     if mode == "personal_waitid":
         if not m.text or not m.text.strip().isdigit():
             send_premium(m.chat.id, "❌ user_id number hona chahiye")
@@ -889,9 +1409,58 @@ def admin_state_handler(m: types.Message):
 @bot.chat_join_request_handler()
 def on_join_request(req: types.ChatJoinRequest):
     uid = req.from_user.id
+    chat_id = req.chat.id
     add_req_user(uid)
-    send_greeting(uid, req.from_user)  # sabse pehle greeting
-    send_welcome_contents(uid)
+    try:
+        remember_chat(req.chat)
+    except Exception as e:
+        logger.warning("remember_chat: %s", e)
+    name = user_display_name(req.from_user)
+
+    if data.get("auto_accept"):
+        # ON: greeting + content bhejo, phir accept karo
+        accept_user(chat_id, uid, name, user_chat_id=getattr(req, "user_chat_id", None))
+    else:
+        # OFF: request pending me save, ON karte hi accept + content jayega
+        add_pending(chat_id, uid, name)
+
+
+def _is_bottom_press(m: types.Message) -> bool:
+    try:
+        if not m.text or is_admin(m.from_user.id):
+            return False
+        t = m.text.strip()
+        return t in current_labels() or t in data.get("bottom_labels_seen", [])
+    except Exception:
+        return False
+
+
+@bot.message_handler(content_types=["text"], func=_is_bottom_press)
+def on_bottom_button(m: types.Message):
+    """User ne neeche wali keyboard ka button dabaya."""
+    add_user(m.from_user.id)
+    t = m.text.strip()
+    btn = next((b for b in data.get("bottom_buttons", []) if b.get("text") == t), None)
+    if btn is None:
+        # Purani keyboard ka hata hua button: nayi keyboard (ya khali) bhej do
+        send_text_with_bottom_kb(m.chat.id, "⚠️ Menu update ho gaya hai, naya menu neeche hai 👇",
+                                 remove_if_empty=True)
+        return
+
+    ids = button_content_ids(btn)
+    if ids:
+        contents = data.get("welcome_contents", [])
+        idxs = [i - 1 for i in ids if 1 <= i <= len(contents)]
+        if not idxs or not send_welcome_contents(m.chat.id, only_indexes=idxs, with_buttons=False):
+            send_premium(m.chat.id, "❌ ye content abhi available nahi hai.")
+        return
+
+    if btn.get("url"):
+        # Reply keyboard se seedha link nahi khul sakta: ek inline URL button bhejo
+        styled = build_raw_keyboard([{**btn, "row": 0}])
+        plain = build_raw_keyboard([{**btn, "row": 0, "color": None, "icon_custom_emoji_id": None}])
+        if not send_premium(m.chat.id, "👇 Neeche button dabao", raw_kb=styled):
+            send_premium(m.chat.id, "👇 Neeche button dabao", raw_kb=plain)
 
 @bot.message_handler(
     content_types=["text", "photo", "video", "document", "voice", "audio", "sticker", "animation"],
